@@ -1,5 +1,6 @@
 //! Sky Lance: wearing an Elytra, hold use with a spear and let go to be flung forward like a
-//! Riptide Trident, no water or rain needed. In flight, jabbing with a Lunge spear dashes too.
+//! Riptide Trident, no water or rain needed. In flight, holding Attack or Use with a Lunge spear
+//! keeps dashing.
 
 mod gear;
 mod hand;
@@ -15,6 +16,7 @@ use launch::Launch;
 use lunge::Lunge;
 use mod_api::*;
 use std::collections::{HashMap, HashSet};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError, RwLock, RwLockReadGuard};
 
 fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -29,6 +31,9 @@ pub struct Shared {
     spin: Mutex<spin::Spin>,
     cooldowns: Mutex<HashMap<u128, i32>>,
     lunges: Mutex<HashMap<u128, i32>>,
+    /// The game reported an Attack or Use press since the last tick.
+    pressed: AtomicBool,
+    pacer: Mutex<rules::Pacer>,
     living: RwLock<HashSet<String>>,
     models: Mutex<Option<visuals::Models>>,
 }
@@ -43,12 +48,21 @@ impl Shared {
     fn lunges(&self) -> MutexGuard<'_, HashMap<u128, i32>> {
         lock(&self.lunges)
     }
+    fn pacer(&self) -> MutexGuard<'_, rules::Pacer> {
+        lock(&self.pacer)
+    }
     fn models(&self) -> MutexGuard<'_, Option<visuals::Models>> {
         lock(&self.models)
     }
     fn living_types(&self) -> RwLockReadGuard<'_, HashSet<String>> {
         self.living.read().unwrap_or_else(PoisonError::into_inner)
     }
+}
+
+/// The unit vector `body` looks along. The game answers `view_vector` only where it runs the
+/// world, not on the player's screen, so this works it out from the rotation, which both answer.
+fn look(host: &dyn Host, body: EntityRef) -> Option<[f64; 3]> {
+    body.rotation(host).map(|[yaw, pitch]| rules::look_vector(yaw, pitch))
 }
 
 #[derive(Default)]
@@ -99,18 +113,22 @@ impl Hooks for SkyLance {
 
     fn interaction_key_mapping_triggered(
         &self,
-        host: &mut dyn ClientHost,
+        _host: &mut dyn ClientHost,
         event: &mut InteractionKeyMappingTriggeredEvent,
     ) -> Flow {
-        // A queued attack press that will act: for a spear, a charged jab.
-        if event.key == InteractionKey::Attack && event.attempt == InteractionAttempt::Press && !event.cancelled {
-            lunge::on_jab(&self.shared, host);
+        // Noted for this tick's lunge: a quick tap can be over before the tick looks at the button.
+        if matches!(event.key, InteractionKey::Attack | InteractionKey::Use)
+            && event.attempt == InteractionAttempt::Press
+            && !event.cancelled
+        {
+            self.shared.pressed.store(true, Ordering::Relaxed);
         }
         Flow::Continue
     }
 
     fn client_tick_post(&self, host: &mut dyn ClientHost, _event: &mut ClientTickPostEvent) {
         spin::tick(&self.shared, host);
+        lunge::client_tick(&self.shared, host);
     }
 
     fn living_model_posed(&self, _cx: &dyn LoopContext, event: &mut LivingModelPosedEvent<'_>) {

@@ -17,10 +17,14 @@ pub const DEFAULT_WIND_UP: i32 = 10;
 pub const MAX_AIR_SPEED: f64 = 3.5;
 /// The dash each level of Lunge gives, as on the ground.
 pub const LUNGE_PER_LEVEL: f64 = 0.458;
-/// Food exhaustion per level of Lunge, as on the ground.
-pub const LUNGE_EXHAUSTION: f32 = 4.0;
+/// Food exhaustion for each lunge in flight: a quarter of a hunger point, small enough to keep going.
+pub const LUNGE_EXHAUSTION: f32 = 1.0;
 /// Outside creative, Lunge needs this much food.
 pub const LUNGE_MIN_FOOD: i32 = 7;
+/// Ticks between lunges while Attack or Use stays held in flight: two a second.
+pub const LUNGE_REPEAT_TICKS: u32 = 10;
+/// Shortest gap before another tap lunges again, in ticks.
+pub const LUNGE_TAP_TICKS: u32 = 6;
 
 pub fn lunge_strength(level: i32) -> f64 {
     f64::from(level.max(0)) * LUNGE_PER_LEVEL
@@ -32,6 +36,19 @@ pub fn lunge_sound(level: i32) -> &'static str {
         2 => "minecraft:item.spear.lunge_2",
         _ => "minecraft:item.spear.lunge_3",
     }
+}
+
+/// The unit vector a body turned to `yaw` and `pitch` (degrees) looks along, as
+/// `Entity.calculateViewVector` works it out.
+pub fn look_vector(yaw: f32, pitch: f32) -> [f64; 3] {
+    let (yaw, pitch) = (f64::from(yaw).to_radians(), f64::from(pitch).to_radians());
+    [-yaw.sin() * pitch.cos(), -pitch.sin(), yaw.cos() * pitch.cos()]
+}
+
+/// Whether a body moving at `before` ran into a wall: a tick later a sideways part of its speed
+/// is exactly zero, which in play only a collision does (`Entity.move`).
+pub fn hit_wall(before: [f64; 3], now: [f64; 3]) -> bool {
+    [0, 2].into_iter().any(|axis| before[axis].abs() > 0.1 && now[axis] == 0.0)
 }
 
 fn length(v: [f64; 3]) -> f64 {
@@ -49,15 +66,15 @@ pub fn air_push(velocity: [f64; 3], push: [f64; 3]) -> [f64; 3] {
     std::array::from_fn(|i| sum[i] * (limit / speed) - velocity[i])
 }
 
-/// What a jab needs to lunge in flight.
+/// What a lunge in flight needs.
 #[derive(Clone, Copy, Debug)]
 pub struct Lunger {
     pub alive: bool,
     pub spectator: bool,
     pub riding: bool,
     pub in_water: bool,
-    /// Gliding with a usable Elytra: where the game's own Lunge stops working.
-    pub gliding: bool,
+    /// Gliding on an Elytra or flying in creative: on the ground the game's own Lunge applies.
+    pub flying: bool,
     /// The spear's level of Lunge.
     pub level: i32,
     pub spear_breaking: bool,
@@ -65,15 +82,100 @@ pub struct Lunger {
     pub food: i32,
 }
 
+/// Why no lunge happened.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Refusal {
+    /// Dead or spectating.
+    Gone,
+    Grounded,
+    NoLunge,
+    Riding,
+    InWater,
+    Breaking,
+    Hungry,
+}
+
+pub fn refusal(l: &Lunger) -> Option<Refusal> {
+    if !l.alive || l.spectator {
+        Some(Refusal::Gone)
+    } else if !l.flying {
+        Some(Refusal::Grounded)
+    } else if l.level <= 0 {
+        Some(Refusal::NoLunge)
+    } else if l.riding {
+        Some(Refusal::Riding)
+    } else if l.in_water {
+        Some(Refusal::InWater)
+    } else if l.spear_breaking {
+        Some(Refusal::Breaking)
+    } else if !l.creative && l.food < LUNGE_MIN_FOOD {
+        Some(Refusal::Hungry)
+    } else {
+        None
+    }
+}
+
 pub fn may_lunge(l: &Lunger) -> bool {
-    l.alive
-        && !l.spectator
-        && !l.riding
-        && !l.in_water
-        && l.gliding
-        && l.level > 0
-        && !l.spear_breaking
-        && (l.creative || l.food >= LUNGE_MIN_FOOD)
+    refusal(l).is_none()
+}
+
+/// What to tell the player, for the refusals they can do something about.
+pub fn explain(why: Refusal) -> Option<&'static str> {
+    match why {
+        Refusal::Gone | Refusal::Grounded => None,
+        Refusal::NoLunge => Some("this spear has no Lunge enchantment"),
+        Refusal::Riding => Some("can't lunge while riding"),
+        Refusal::InWater => Some("can't lunge in water"),
+        Refusal::Breaking => Some("your spear is about to break"),
+        Refusal::Hungry => Some("too hungry to lunge (needs 7 food)"),
+    }
+}
+
+/// Paces lunges off the Attack and Use buttons: one as soon as a button goes down, then one every
+/// [`LUNGE_REPEAT_TICKS`] for as long as it stays down. A tap that comes too soon waits its turn.
+#[derive(Debug, Default)]
+pub struct Pacer {
+    /// Ticks since the last lunge was due; None before the first.
+    since: Option<u32>,
+    /// A press still waiting for its lunge.
+    queued: bool,
+    was_down: bool,
+    /// Lunges made since the buttons were last up.
+    chain: u32,
+    warned: bool,
+}
+
+impl Pacer {
+    /// One client tick: `down` is whether a button is held now, `pressed` that the game reported a
+    /// press since the last tick (a tap can come and go between two ticks). True when a lunge is due.
+    pub fn tick(&mut self, down: bool, pressed: bool) -> bool {
+        self.since = self.since.map(|s| s.saturating_add(1));
+        let went_down = down && !self.was_down;
+        self.was_down = down;
+        self.queued |= pressed || went_down;
+        if !down && !self.queued {
+            (self.chain, self.warned) = (0, false);
+            return false;
+        }
+        let since = self.since.unwrap_or(u32::MAX);
+        let due = (self.queued && since >= LUNGE_TAP_TICKS) || (down && since >= LUNGE_REPEAT_TICKS);
+        if due {
+            self.since = Some(0);
+            self.queued = false;
+        }
+        due
+    }
+
+    /// Counts a lunge that was made; gives how many this hold has made.
+    pub fn lunged(&mut self) -> u32 {
+        self.chain = self.chain.saturating_add(1);
+        self.chain
+    }
+
+    /// True the first time in a hold, so a refusal is said once and not twice a second.
+    pub fn warn_once(&mut self) -> bool {
+        !std::mem::replace(&mut self.warned, true)
+    }
 }
 
 pub fn held_ticks(time_left: i32) -> i32 {
@@ -163,7 +265,7 @@ mod tests {
         spectator: false,
         riding: false,
         in_water: false,
-        gliding: true,
+        flying: true,
         level: 1,
         spear_breaking: false,
         creative: false,
@@ -172,17 +274,92 @@ mod tests {
 
     #[test]
     fn a_mid_air_lunge_needs_flight_lunge_and_food() {
-        assert!(may_lunge(&FLYING));
+        assert_eq!(refusal(&FLYING), None);
         // On the ground or falling, the game's own Lunge applies instead.
-        assert!(!may_lunge(&Lunger { gliding: false, ..FLYING }));
-        assert!(!may_lunge(&Lunger { level: 0, ..FLYING }));
-        assert!(!may_lunge(&Lunger { food: 6, ..FLYING }));
-        assert!(may_lunge(&Lunger { food: 0, creative: true, ..FLYING }));
-        assert!(!may_lunge(&Lunger { in_water: true, ..FLYING }));
-        assert!(!may_lunge(&Lunger { riding: true, ..FLYING }));
-        assert!(!may_lunge(&Lunger { spectator: true, ..FLYING }));
-        assert!(!may_lunge(&Lunger { alive: false, ..FLYING }));
-        assert!(!may_lunge(&Lunger { spear_breaking: true, ..FLYING }));
+        assert_eq!(refusal(&Lunger { flying: false, ..FLYING }), Some(Refusal::Grounded));
+        assert_eq!(refusal(&Lunger { level: 0, ..FLYING }), Some(Refusal::NoLunge));
+        assert_eq!(refusal(&Lunger { food: 6, ..FLYING }), Some(Refusal::Hungry));
+        assert_eq!(refusal(&Lunger { food: 0, creative: true, ..FLYING }), None);
+        assert_eq!(refusal(&Lunger { in_water: true, ..FLYING }), Some(Refusal::InWater));
+        assert_eq!(refusal(&Lunger { riding: true, ..FLYING }), Some(Refusal::Riding));
+        assert_eq!(refusal(&Lunger { spectator: true, ..FLYING }), Some(Refusal::Gone));
+        assert_eq!(refusal(&Lunger { alive: false, ..FLYING }), Some(Refusal::Gone));
+        assert_eq!(refusal(&Lunger { spear_breaking: true, ..FLYING }), Some(Refusal::Breaking));
+    }
+
+    #[test]
+    fn only_things_a_player_can_fix_are_said() {
+        assert_eq!(explain(Refusal::Grounded), None);
+        assert_eq!(explain(Refusal::Gone), None);
+        for why in [Refusal::NoLunge, Refusal::Riding, Refusal::InWater, Refusal::Breaking, Refusal::Hungry] {
+            assert!(explain(why).is_some(), "{why:?}");
+        }
+    }
+
+    #[test]
+    fn holding_a_button_lunges_at_once_then_twice_a_second() {
+        let mut pacer = Pacer::default();
+        let due: Vec<u32> = (0..61).filter(|_| pacer.tick(true, false)).collect();
+        assert_eq!(due, [0, 10, 20, 30, 40, 50, 60]);
+    }
+
+    #[test]
+    fn a_second_tap_waits_for_the_gap_and_is_not_lost() {
+        let mut pacer = Pacer::default();
+        assert!(pacer.tick(true, true));
+        assert!(!pacer.tick(false, false));
+        assert!(!pacer.tick(true, true));
+        let due: Vec<u32> = (3..20).filter(|_| pacer.tick(false, false)).collect();
+        assert_eq!(due, [LUNGE_TAP_TICKS]);
+    }
+
+    #[test]
+    fn a_tap_shorter_than_a_tick_still_lunges() {
+        let mut pacer = Pacer::default();
+        assert!(pacer.tick(false, true));
+        assert!(!pacer.tick(false, false));
+    }
+
+    #[test]
+    fn a_press_seen_twice_is_one_lunge() {
+        // The game's press report and the held button arrive in the same tick.
+        let mut pacer = Pacer::default();
+        assert!(pacer.tick(true, true));
+        let due = (1..10).filter(|_| pacer.tick(true, false)).count();
+        assert_eq!(due, 0);
+    }
+
+    #[test]
+    fn letting_go_starts_the_count_and_the_warning_over() {
+        let mut pacer = Pacer::default();
+        assert!(pacer.tick(true, true));
+        assert_eq!((pacer.lunged(), pacer.lunged()), (1, 2));
+        assert!(pacer.warn_once() && !pacer.warn_once());
+        pacer.tick(false, false);
+        assert_eq!(pacer.lunged(), 1);
+        assert!(pacer.warn_once());
+    }
+
+    #[test]
+    fn holding_keeps_you_flying_fast_even_with_lunge_one() {
+        for level in 1..=3 {
+            let mut pacer = Pacer::default();
+            let mut velocity = [0.0_f64; 3];
+            let mut slowest = f64::MAX;
+            for tick in 0..200 {
+                if pacer.tick(true, false) {
+                    let add = air_push(velocity, [0.0, 0.0, lunge_strength(level)]);
+                    velocity = std::array::from_fn(|i| velocity[i] + add[i]);
+                }
+                // An Elytra keeps 99% of its speed each tick.
+                velocity = velocity.map(|v| v * 0.99);
+                if tick >= 100 {
+                    slowest = slowest.min(length(velocity));
+                }
+                assert!(length(velocity) <= MAX_AIR_SPEED + 1e-9);
+            }
+            assert!(slowest > 2.0, "level {level}: {slowest}");
+        }
     }
 
     #[test]
@@ -203,6 +380,31 @@ mod tests {
         assert!((length(after) - 5.0).abs() < 1e-9 && after[2] > 0.0, "{after:?}");
         // The strongest single launch from standing is never held back.
         assert_eq!(air_push([0.0; 3], [strength("minecraft:netherite_spear"), 0.0, 0.0])[0], 3.0);
+    }
+
+    #[test]
+    fn the_look_vector_points_where_the_game_says() {
+        let near = |a: [f64; 3], b: [f64; 3]| (0..3).all(|i| (a[i] - b[i]).abs() < 1e-6);
+        // Yaw 0 faces south (+Z), 90 west (-X), -90 east (+X), 180 north (-Z).
+        assert!(near(look_vector(0.0, 0.0), [0.0, 0.0, 1.0]));
+        assert!(near(look_vector(90.0, 0.0), [-1.0, 0.0, 0.0]));
+        assert!(near(look_vector(-90.0, 0.0), [1.0, 0.0, 0.0]));
+        assert!(near(look_vector(180.0, 0.0), [0.0, 0.0, -1.0]));
+        // Negative pitch looks up.
+        assert!(near(look_vector(37.0, -90.0), [0.0, 1.0, 0.0]));
+        assert!(near(look_vector(-200.0, 90.0), [0.0, -1.0, 0.0]));
+        let slant = look_vector(725.0, -33.0);
+        assert!((length(slant) - 1.0).abs() < 1e-9 && slant[1] > 0.0);
+    }
+
+    #[test]
+    fn only_a_wall_stops_a_sideways_speed_dead() {
+        assert!(hit_wall([1.5, 0.2, 0.3], [0.0, 0.1, 0.29]));
+        assert!(hit_wall([0.0, 0.0, -2.0], [0.0, -0.1, -0.0]));
+        // Slowing down, turning and hitting a floor or ceiling are not walls.
+        assert!(!hit_wall([1.5, 0.2, 0.3], [1.4, 0.0, 0.29]));
+        assert!(!hit_wall([1.5, 0.0, 0.0], [-0.3, 0.0, 0.0]));
+        assert!(!hit_wall([0.05, -1.0, 0.0], [0.0, 0.0, 0.0]));
     }
 
     #[test]

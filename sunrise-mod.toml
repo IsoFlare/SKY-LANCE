@@ -1,7 +1,7 @@
 id = "sky_lance"
 name = "Sky Lance"
-version = "1.1.0"
-description = "Wear an Elytra, hold use with a spear and let go to fly off like a Riptide Trident, no rain needed. While gliding, jab with a Lunge spear to dash again."
+version = "1.2.0"
+description = "Wear an Elytra, hold use with a spear and let go to fly off like a Riptide Trident, no rain needed. While flying, hold Attack or Use with a Lunge spear to keep dashing."
 authors = ["ISOFLARE"]
 # A native mod: Rust in src/, compiled by `cargo sunrise-mod build` against the game build [native] pins.
 # Both sides: your own screen launches you, the world checks it, wears the spear and plays the sound.

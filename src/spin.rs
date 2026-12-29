@@ -60,14 +60,18 @@ pub struct Spin {
     pub crouching: bool,
     pub wings: Wings,
     bounds: Option<[[f64; 3]; 2]>,
+    /// The body's speed a tick ago, or as the launch left it, to tell when a wall stops it.
+    velocity: [f64; 3],
 }
 
 impl Spin {
-    pub fn start(&mut self, player: u32) {
+    /// Starts the spin of a `player` just launched to `velocity`.
+    pub fn start(&mut self, player: u32, velocity: [f64; 3]) {
         if self.owner != Some(player) {
             *self = Spin { owner: Some(player), ..Spin::default() };
         }
         self.ticks = crate::rules::SPIN_TICKS;
+        self.velocity = velocity;
     }
 
     /// Whether `entity` is the local player and spinning.
@@ -111,8 +115,8 @@ fn contact(
             return ControlFlow::Continue(());
         };
         let kind = kind.as_str();
-        // Spectators are sent as invisible players and are never hit.
-        if kind == "minecraft:player" && other.is_invisible(host) == Some(true) {
+        // Spectators are never hit.
+        if kind == "minecraft:player" && other.spectator(host) == Some(true) {
             return ControlFlow::Continue(());
         }
         if living.contains(kind) {
@@ -154,6 +158,7 @@ pub fn tick(shared: &Shared, host: &mut dyn ClientHost) {
             *spin = Spin { owner: Some(body.id()), ..Spin::default() };
         }
         let before = std::mem::replace(&mut spin.bounds, bounds);
+        let was = std::mem::replace(&mut spin.velocity, velocity);
         spin.glide = if gliding { spin.glide.saturating_add(1) } else { 0 };
         spin.crouching = crouching;
         spin.elytra = elytra;
@@ -171,7 +176,7 @@ pub fn tick(shared: &Shared, host: &mut dyn ClientHost) {
                 spin.ticks = 0;
                 true
             }
-            Contact::Nothing if body.horizontal_collision(view) == Some(true) => {
+            Contact::Nothing if crate::rules::hit_wall(was, velocity) => {
                 spin.ticks = 0;
                 false
             }
@@ -192,10 +197,10 @@ mod tests {
     fn a_spin_lasts_only_for_its_own_player() {
         let mut spin = Spin::default();
         assert!(!spin.spinning(7));
-        spin.start(7);
+        spin.start(7, [0.0; 3]);
         assert!(spin.spinning(7));
         assert!(!spin.spinning(8));
-        spin.start(9);
+        spin.start(9, [0.0; 3]);
         assert!(spin.spinning(9) && !spin.spinning(7));
     }
 

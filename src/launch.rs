@@ -67,21 +67,22 @@ pub fn on_release(shared: &Shared, host: &mut dyn ClientHost, event: &mut Releas
     if !ready {
         return;
     }
-    let Some(look) = body.view_vector(view) else {
+    let Some(look) = crate::look(view, body) else {
         return;
     };
     let speed = rules::strength(event.stack.item().id(view).unwrap_or_default());
     let grounded = body.on_ground(view).unwrap_or(false);
+    let velocity = body.delta_movement(view).unwrap_or_default();
     let mut push = look.map(|v| v * speed);
     if !grounded {
-        push = rules::air_push(body.delta_movement(view).unwrap_or_default(), push);
+        push = rules::air_push(velocity, push);
     }
     let _ = body.push(host, push);
     if grounded {
         let _ = body.move_by(host, [0.0, rules::GROUND_HOP, 0.0], MoveCause::SelfMovement);
     }
     visuals::ensure_models(shared, host);
-    shared.spin().start(body.id());
+    shared.spin().start(body.id(), std::array::from_fn(|i| velocity[i] + push[i]));
     event.used = true;
     let _ = token.send(host, &Launch { off_hand: hand == Hand::Off });
 }
@@ -124,7 +125,7 @@ pub fn on_server(shared: &Shared, message: Launch, ctx: &mut dyn IPayloadContext
         }
         last.insert(id, now);
     }
-    let Some(look) = body.view_vector(view) else {
+    let Some(look) = crate::look(view, body) else {
         return Ok(());
     };
     let speed = rules::strength(spear.item().id(view).unwrap_or_default());
